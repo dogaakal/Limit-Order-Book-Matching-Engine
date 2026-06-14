@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++-13
+
+      - name: Configure (Release)
+        env:
+          CC: gcc-13
+          CXX: g++-13
+        # Drop -march=native on CI runners to keep the build portable.
+        run: cmake --preset release -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
