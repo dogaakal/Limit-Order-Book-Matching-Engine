@@ -1,17 +1,42 @@
 #include <benchmark/benchmark.h>
 
-#include "lob/version.hpp"
+#include <vector>
 
-// Placeholder market-data replay benchmark. This will eventually stream sample
-// data from data/ through the matching engine. For now it just exercises the
-// benchmark harness so the bench target builds and runs end to end.
-static void BM_VersionCode(benchmark::State& state) {
+#include "lob/engine.hpp"
+#include "lob/events.hpp"
+#include "lob/feed.hpp"
+#include "lob/generator.hpp"
+#include "lob/replay.hpp"
+
+// Market-data replay benchmark. A synthetic feed is generated ONCE, outside the
+// timed loop (so no generation or file I/O is measured), then replayed through a
+// fresh engine on each iteration. replay() — the same function the CLI uses — is
+// exactly what we time, end to end over the whole event vector.
+//
+// The engine carries no sink (the cheapest path: a single null check gates all
+// emission), so this measures pure matching throughput. The reported items/s is
+// events replayed per second.
+static void BM_Replay(benchmark::State& state) {
+    lob::GenConfig cfg;
+    cfg.num_events = static_cast<std::uint64_t>(state.range(0));
+    cfg.seed = 1;
+    const std::vector<lob::FeedEvent> events = lob::generate_feed(cfg);
+
+    std::uint64_t trades = 0;
     for (auto _ : state) {
-        int code = lob::version_major * 10000 + lob::version_minor * 100 +
-                   lob::version_patch;
-        benchmark::DoNotOptimize(code);
+        // A fresh engine each iteration so we replay from an empty book; this
+        // construction is cheap relative to replaying the whole feed.
+        lob::MatchingEngine engine;
+        const lob::ReplayStats stats = lob::replay(events, engine);
+        trades = stats.trades;
+        benchmark::DoNotOptimize(trades);
+        benchmark::ClobberMemory();
     }
+
+    state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) *
+                            static_cast<std::int64_t>(events.size()));
+    state.counters["trades"] = static_cast<double>(trades);
 }
-BENCHMARK(BM_VersionCode);
+BENCHMARK(BM_Replay)->Arg(100'000)->Arg(1'000'000)->Unit(benchmark::kMillisecond);
 
 BENCHMARK_MAIN();

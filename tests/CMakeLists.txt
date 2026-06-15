@@ -16,6 +16,7 @@ add_executable(lob_tests
     test_engine.cpp
     test_events.cpp
     test_edge_cases.cpp
+    test_feed.cpp
 )
 
 target_link_libraries(lob_tests

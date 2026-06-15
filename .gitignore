@@ -34,3 +34,8 @@ compile_commands.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Generated market-data feeds: regenerate locally with lob_gen (see
+# data/FORMAT.md). Only the small committed sample is kept.
+/data/*.csv
+!/data/sample_100k.csv

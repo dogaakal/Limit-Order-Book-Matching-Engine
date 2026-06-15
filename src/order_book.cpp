@@ -2,178 +2,331 @@
 
 namespace lob {
 
-void OrderBook::rest(const Order& order) {
-    if (order.side == Side::Buy) {
-        // operator[] default-constructs the Level if this is a new price.
-        Level& level = bids_[order.price];
-        level.orders.push_back(order);
-        level.total_qty += order.quantity;
-        index_[order.id] = Locator{order.side, order.price,
-                                    std::prev(level.orders.end())};
+// ---------------------------------------------------------------------------
+// SideLadder — one side of the book as a price-indexed flat array.
+// ---------------------------------------------------------------------------
+
+void SideLadder::list_push_back(BookLevel& level, OrderNode* node) {
+    node->next = nullptr;
+    node->prev = level.tail;
+    if (level.tail != nullptr) {
+        level.tail->next = node;
     } else {
-        Level& level = asks_[order.price];
-        level.orders.push_back(order);
-        level.total_qty += order.quantity;
-        index_[order.id] = Locator{order.side, order.price,
-                                    std::prev(level.orders.end())};
+        level.head = node;  // first node in the level
+    }
+    level.tail = node;
+}
+
+void SideLadder::list_erase(BookLevel& level, OrderNode* node) {
+    if (node->prev != nullptr) {
+        node->prev->next = node->next;
+    } else {
+        level.head = node->next;
+    }
+    if (node->next != nullptr) {
+        node->next->prev = node->prev;
+    } else {
+        level.tail = node->prev;
+    }
+    node->prev = nullptr;
+    node->next = nullptr;
+}
+
+void SideLadder::init_band(Price price) {
+    // Centre the band on the first resting price so it can grow either way, but
+    // never start below tick 1 (valid order prices are positive; budgeting the
+    // band below 1 would only waste slots).
+    base_ = price - static_cast<Price>(kCapacity / 2);
+    if (base_ < 1) {
+        base_ = 1;
+    }
+    slots_.assign(kCapacity, BookLevel{});
+    initialized_ = true;
+}
+
+void SideLadder::advance_best() {
+    // Precondition: occupied_ > 0, so a worse-priced occupied slot exists. For a
+    // bid the next best is the highest occupied slot below best_idx_; for an ask
+    // the lowest occupied slot above it.
+    if (is_bid_) {
+        for (std::size_t i = best_idx_; i-- > 0;) {
+            if (slots_[i].head != nullptr) {
+                best_idx_ = i;
+                return;
+            }
+        }
+    } else {
+        for (std::size_t i = best_idx_ + 1; i < slots_.size(); ++i) {
+            if (slots_[i].head != nullptr) {
+                best_idx_ = i;
+                return;
+            }
+        }
     }
 }
 
-const Order* OrderBook::front(Side side) const {
-    if (side == Side::Buy) {
-        if (bids_.empty()) {
-            return nullptr;
-        }
-        // begin() is the best (highest) bid level; its list is never empty
-        // because fill_front pops a level as soon as it drains.
-        return &bids_.begin()->second.orders.front();
+void SideLadder::insert(OrderNode* node) {
+    const Price price = node->order.price;
+    if (!initialized_) {
+        init_band(price);
     }
-    if (asks_.empty()) {
+
+    if (in_band(price)) {
+        const std::size_t idx = slot_index(price);
+        BookLevel& level = slots_[idx];
+        const bool was_empty = (level.head == nullptr);
+        list_push_back(level, node);
+        level.total_qty += node->order.quantity;
+        if (was_empty) {
+            // A new occupied slot: it becomes the best if the side was empty or
+            // it is more aggressive than the current best.
+            if (occupied_ == 0 || better_than_best(idx)) {
+                best_idx_ = idx;
+            }
+            ++occupied_;
+        }
+        return;
+    }
+
+    // Out-of-band: park it in the fallback map (correctness safety net).
+    BookLevel& level = fallback_[price];
+    list_push_back(level, node);
+    level.total_qty += node->order.quantity;
+}
+
+std::optional<Price> SideLadder::best_price() const {
+    const bool has_arr = occupied_ > 0;
+    const bool has_fb = !fallback_.empty();
+    if (!has_arr && !has_fb) {
+        return std::nullopt;
+    }
+    if (has_arr && !has_fb) {
+        return base_ + static_cast<Price>(best_idx_);
+    }
+    // Fallback's best is its highest price for a bid, lowest for an ask.
+    const Price fb = is_bid_ ? std::prev(fallback_.end())->first
+                             : fallback_.begin()->first;
+    if (!has_arr) {
+        return fb;
+    }
+    const Price arr = base_ + static_cast<Price>(best_idx_);
+    return is_bid_ ? std::max(arr, fb) : std::min(arr, fb);
+}
+
+OrderNode* SideLadder::front_node() const {
+    const bool has_arr = occupied_ > 0;
+    const bool has_fb = !fallback_.empty();
+    if (!has_arr && !has_fb) {
         return nullptr;
     }
-    // begin() is the best (lowest) ask level.
-    return &asks_.begin()->second.orders.front();
+    if (has_arr && !has_fb) {
+        return slots_[best_idx_].head;
+    }
+    auto fb_it = is_bid_ ? std::prev(fallback_.end()) : fallback_.begin();
+    if (!has_arr) {
+        return fb_it->second.head;
+    }
+    const Price arr = base_ + static_cast<Price>(best_idx_);
+    const bool arr_better = is_bid_ ? (arr >= fb_it->first) : (arr <= fb_it->first);
+    return arr_better ? slots_[best_idx_].head : fb_it->second.head;
 }
 
-void OrderBook::fill_front(Side side, Quantity qty) {
-    if (side == Side::Buy) {
-        auto level_it = bids_.begin();
-        Level& level = level_it->second;
-        Order& resting = level.orders.front();
-        resting.quantity -= qty;
-        level.total_qty -= qty;
-        if (resting.quantity == 0) {
-            index_.erase(resting.id);
-            level.orders.pop_front();
-            if (level.orders.empty()) {
-                bids_.erase(level_it);
+OrderNode* SideLadder::fill_front(Quantity qty) {
+    // Resolve where the best level lives (array slot vs fallback entry), since
+    // the post-drain bookkeeping differs.
+    const bool has_arr = occupied_ > 0;
+    bool from_array;
+    if (!has_arr) {
+        from_array = false;
+    } else if (fallback_.empty()) {
+        from_array = true;
+    } else {
+        auto fb_it = is_bid_ ? std::prev(fallback_.end()) : fallback_.begin();
+        const Price arr = base_ + static_cast<Price>(best_idx_);
+        from_array = is_bid_ ? (arr >= fb_it->first) : (arr <= fb_it->first);
+    }
+
+    BookLevel& level = from_array ? slots_[best_idx_]
+                                  : (is_bid_ ? std::prev(fallback_.end())->second
+                                             : fallback_.begin()->second);
+    OrderNode* node = level.head;
+    node->order.quantity -= qty;
+    level.total_qty -= qty;
+    if (node->order.quantity != 0) {
+        return nullptr;  // partial fill, order stays at the front
+    }
+
+    list_erase(level, node);
+    if (level.head == nullptr) {
+        // Level drained: retire it.
+        if (from_array) {
+            --occupied_;
+            if (occupied_ > 0) {
+                advance_best();
+            }
+        } else {
+            fallback_.erase(is_bid_ ? std::prev(fallback_.end())
+                                    : fallback_.begin());
+        }
+    }
+    return node;
+}
+
+void SideLadder::erase(OrderNode* node) {
+    const Price price = node->order.price;
+    if (in_band(price)) {
+        const std::size_t idx = slot_index(price);
+        BookLevel& level = slots_[idx];
+        level.total_qty -= node->order.quantity;
+        list_erase(level, node);
+        if (level.head == nullptr) {
+            --occupied_;
+            // If we just emptied the best slot, move to the next occupied one.
+            if (idx == best_idx_ && occupied_ > 0) {
+                advance_best();
             }
         }
         return;
     }
 
-    auto level_it = asks_.begin();
-    Level& level = level_it->second;
-    Order& resting = level.orders.front();
-    resting.quantity -= qty;
-    level.total_qty -= qty;
-    if (resting.quantity == 0) {
-        index_.erase(resting.id);
-        level.orders.pop_front();
-        if (level.orders.empty()) {
-            asks_.erase(level_it);
-        }
+    auto it = fallback_.find(price);
+    BookLevel& level = it->second;
+    level.total_qty -= node->order.quantity;
+    list_erase(level, node);
+    if (level.head == nullptr) {
+        fallback_.erase(it);
     }
 }
 
-const Order* OrderBook::get(OrderId id) const {
-    auto it = index_.find(id);
-    return it == index_.end() ? nullptr : &*it->second.it;
+void SideLadder::reduce(OrderNode* node, Quantity new_qty) {
+    const Price price = node->order.price;
+    BookLevel& level = in_band(price) ? slots_[slot_index(price)]
+                                      : fallback_.find(price)->second;
+    level.total_qty -= (node->order.quantity - new_qty);
+    node->order.quantity = new_qty;
 }
 
-bool OrderBook::cancel(OrderId id) {
-    auto idx_it = index_.find(id);
-    if (idx_it == index_.end()) {
-        return false;  // unknown / not resting.
+Quantity SideLadder::volume_at(Price price) const {
+    if (in_band(price)) {
+        return slots_[slot_index(price)].total_qty;
     }
-    const Locator& loc = idx_it->second;
-
-    // The Locator carries the side and price, so we reach the owning level
-    // directly — no scan. The stored list iterator is the order's own node.
-    if (loc.side == Side::Buy) {
-        auto level_it = bids_.find(loc.price);
-        Level& level = level_it->second;
-        level.total_qty -= loc.it->quantity;
-        level.orders.erase(loc.it);
-        if (level.orders.empty()) {
-            bids_.erase(level_it);  // never keep an empty level around.
-        }
-    } else {
-        auto level_it = asks_.find(loc.price);
-        Level& level = level_it->second;
-        level.total_qty -= loc.it->quantity;
-        level.orders.erase(loc.it);
-        if (level.orders.empty()) {
-            asks_.erase(level_it);
-        }
-    }
-
-    index_.erase(idx_it);
-    return true;
+    auto it = fallback_.find(price);
+    return it == fallback_.end() ? 0 : it->second.total_qty;
 }
 
-bool OrderBook::reduce(OrderId id, Quantity new_qty) {
-    auto idx_it = index_.find(id);
-    if (idx_it == index_.end()) {
-        return false;  // unknown / not resting.
-    }
-    const Locator& loc = idx_it->second;
-
-    // Mutate the node in place — its position in the list is untouched, so time
-    // priority is preserved — and keep the level aggregate in sync.
-    Order& resting = *loc.it;
-    Level& level = (loc.side == Side::Buy) ? bids_.find(loc.price)->second
-                                           : asks_.find(loc.price)->second;
-    level.total_qty -= (resting.quantity - new_qty);
-    resting.quantity = new_qty;
-    return true;
-}
-
-std::optional<Price> OrderBook::best_bid() const {
-    if (bids_.empty()) {
-        return std::nullopt;
-    }
-    // greater<> ordering: begin() is the highest bid.
-    return bids_.begin()->first;
-}
-
-std::optional<Price> OrderBook::best_ask() const {
-    if (asks_.empty()) {
-        return std::nullopt;
-    }
-    // less<> ordering: begin() is the lowest ask.
-    return asks_.begin()->first;
-}
-
-Quantity OrderBook::volume_at(Side side, Price price) const {
-    if (side == Side::Buy) {
-        auto it = bids_.find(price);
-        return it == bids_.end() ? 0 : it->second.total_qty;
-    }
-    auto it = asks_.find(price);
-    return it == asks_.end() ? 0 : it->second.total_qty;
-}
-
-Quantity OrderBook::crossable_quantity(Side side, Price limit) const {
+Quantity SideLadder::crossable_quantity(Price limit) const {
     Quantity total = 0;
-    if (side == Side::Sell) {
-        // Asks are ordered lowest-first; accumulate while price <= limit (a
-        // buyer's limit) and stop as soon as a level is priced above it.
-        for (const auto& [price, level] : asks_) {
-            if (price > limit) {
-                break;
+
+    // Array part: walk from the best slot toward `limit`, stopping at the first
+    // level that no longer satisfies it (slots are price-sorted by construction).
+    if (occupied_ > 0) {
+        if (is_bid_) {
+            for (std::size_t i = best_idx_;; --i) {
+                if (base_ + static_cast<Price>(i) < limit) {
+                    break;
+                }
+                total += slots_[i].total_qty;
+                if (i == 0) {
+                    break;
+                }
             }
-            total += level.total_qty;
+        } else {
+            for (std::size_t i = best_idx_; i < slots_.size(); ++i) {
+                if (base_ + static_cast<Price>(i) > limit) {
+                    break;
+                }
+                total += slots_[i].total_qty;
+            }
         }
-    } else {
-        // Bids are ordered highest-first; accumulate while price >= limit (a
-        // seller's limit) and stop at the first level priced below it.
-        for (const auto& [price, level] : bids_) {
-            if (price < limit) {
-                break;
+    }
+
+    // Fallback part (almost always empty): same predicate, independently sorted.
+    if (!fallback_.empty()) {
+        if (is_bid_) {
+            for (auto it = fallback_.rbegin(); it != fallback_.rend(); ++it) {
+                if (it->first < limit) {
+                    break;
+                }
+                total += it->second.total_qty;
             }
-            total += level.total_qty;
+        } else {
+            for (const auto& [price, level] : fallback_) {
+                if (price > limit) {
+                    break;
+                }
+                total += level.total_qty;
+            }
         }
     }
     return total;
 }
 
+// ---------------------------------------------------------------------------
+// OrderBook — thin dispatch over the two ladders, the pool and the id index.
+// ---------------------------------------------------------------------------
+
+void OrderBook::rest(const Order& order) {
+    OrderNode* node = pool_.acquire();
+    node->order = order;
+    side_ladder(order.side).insert(node);
+    index_.insert(order.id, node);
+}
+
+const Order* OrderBook::front(Side side) const {
+    OrderNode* node = side_ladder(side).front_node();
+    return node == nullptr ? nullptr : &node->order;
+}
+
+void OrderBook::fill_front(Side side, Quantity qty) {
+    OrderNode* drained = side_ladder(side).fill_front(qty);
+    if (drained != nullptr) {
+        index_.erase(drained->order.id);
+        pool_.release(drained);
+    }
+}
+
+const Order* OrderBook::get(OrderId id) const {
+    OrderNode* node = index_.find(id);
+    return node == nullptr ? nullptr : &node->order;
+}
+
+bool OrderBook::cancel(OrderId id) {
+    OrderNode* node = index_.find(id);
+    if (node == nullptr) {
+        return false;  // unknown / not resting.
+    }
+    side_ladder(node->order.side).erase(node);
+    pool_.release(node);
+    index_.erase(id);
+    return true;
+}
+
+bool OrderBook::reduce(OrderId id, Quantity new_qty) {
+    OrderNode* node = index_.find(id);
+    if (node == nullptr) {
+        return false;  // unknown / not resting.
+    }
+    side_ladder(node->order.side).reduce(node, new_qty);
+    return true;
+}
+
+std::optional<Price> OrderBook::best_bid() const { return bids_.best_price(); }
+std::optional<Price> OrderBook::best_ask() const { return asks_.best_price(); }
+
+Quantity OrderBook::volume_at(Side side, Price price) const {
+    return side_ladder(side).volume_at(price);
+}
+
+Quantity OrderBook::crossable_quantity(Side side, Price limit) const {
+    return side_ladder(side).crossable_quantity(limit);
+}
+
 bool OrderBook::contains(OrderId id) const {
-    return index_.find(id) != index_.end();
+    return index_.find(id) != nullptr;
 }
 
 std::size_t OrderBook::depth(Side side) const {
-    return side == Side::Buy ? bids_.size() : asks_.size();
+    return side_ladder(side).depth();
 }
 
 bool OrderBook::check_invariants() const {
@@ -184,41 +337,53 @@ bool OrderBook::check_invariants() const {
 #else
     std::size_t resting_count = 0;
 
-    // Audit one side: walk every level in price order and cross-check each node
+    // Audit one side: walk every non-empty level and cross-check each node
     // against the id index, accumulating the resting-order count as we go.
-    const auto audit_side = [&](const auto& book_side, Side which) -> bool {
-        for (const auto& [price, level] : book_side) {
-            if (level.orders.empty()) {
-                return false;  // an empty level should have been dropped.
+    const auto audit_side = [&](const SideLadder& ladder, Side which) -> bool {
+        bool ok = true;
+        ladder.for_each_level([&](Price price, const BookLevel& level) {
+            if (!ok) {
+                return;
+            }
+            if (level.head == nullptr) {
+                ok = false;  // an empty level should never be visited.
+                return;
             }
             Quantity sum = 0;
-            for (const Order& order : level.orders) {
+            OrderNode* prev = nullptr;
+            for (OrderNode* node = level.head; node != nullptr;
+                 node = node->next) {
+                if (node->prev != prev) {  // links must be consistent.
+                    ok = false;
+                    return;
+                }
+                prev = node;
+                const Order& order = node->order;
                 if (order.quantity == 0) {
-                    return false;  // a drained order should have been removed.
+                    ok = false;  // a drained order should have been removed.
+                    return;
                 }
                 sum += order.quantity;
                 ++resting_count;
 
                 // Every resting node must have a matching index entry that
                 // agrees on side/price and points at THIS exact node.
-                auto it = index_.find(order.id);
-                if (it == index_.end()) {
-                    return false;
+                const OrderNode* indexed = index_.find(order.id);
+                if (indexed == nullptr) {
+                    ok = false;
+                    return;
                 }
-                const Locator& loc = it->second;
-                if (loc.side != which || loc.price != price) {
-                    return false;
-                }
-                if (&*loc.it != &order) {
-                    return false;
+                if (indexed != node || indexed->order.side != which ||
+                    indexed->order.price != price) {
+                    ok = false;
+                    return;
                 }
             }
-            // The level aggregate must equal the summed remaining quantity.
-            if (level.total_qty != sum) {
-                return false;
+            if (level.tail != prev || level.total_qty != sum) {
+                ok = false;
             }
-        }
-        return true;
+        });
+        return ok;
     };
 
     if (!audit_side(bids_, Side::Buy)) {
@@ -236,10 +401,10 @@ bool OrderBook::check_invariants() const {
     }
 
     // The book must never be crossed at rest.
-    if (!bids_.empty() && !asks_.empty()) {
-        if (!(bids_.begin()->first < asks_.begin()->first)) {
-            return false;
-        }
+    const auto bb = bids_.best_price();
+    const auto ba = asks_.best_price();
+    if (bb.has_value() && ba.has_value() && !(*bb < *ba)) {
+        return false;
     }
 
     return true;

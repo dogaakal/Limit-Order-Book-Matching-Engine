@@ -2,6 +2,9 @@ add_library(lob_core STATIC
     version.cpp
     order_book.cpp
     engine.cpp
+    feed.cpp
+    generator.cpp
+    replay.cpp
 )
 
 target_include_directories(lob_core
