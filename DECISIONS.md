@@ -1,5 +1,100 @@
 # Decisions & Performance Log
 
+This file is two things: a **design rationale** for interview prep (below), and the
+**measured performance log** of the optimization pass (from "Baseline benchmark numbers"
+onward). The rationale is the short version — the *why* behind each decision and the answer
+to the obvious follow-up. The log is the receipts.
+
+---
+
+## Design rationale (interview prep)
+
+Each decision as "what / why / the trade-off / the follow-up they'll ask."
+
+### 1. Integer-tick prices, not floats
+- **What:** `Price` is a signed 64-bit integer count of ticks.
+- **Why:** Matching constantly tests price equality and crossing. Floats can't represent
+  most decimals (0.10) exactly, so equality is unreliable and repeated price/notional
+  arithmetic accumulates error — unacceptable for an exchange that reconciles to the cent.
+  Integers make every comparison and arithmetic op exact.
+- **Trade-off:** Need a tick-size mapping to display currency, kept outside the type.
+- **Follow-up — why signed?** So price deltas / spreads don't underflow.
+
+### 2. Price ladder (flat array) instead of `std::map`
+- **What:** Each side is a contiguous `vector<Level>`; price → slot in O(1) by
+  `index = price - base`. `best_bid`/`best_ask` are explicit indices, advanced
+  incrementally.
+- **Why:** `std::map` is O(log n) per access, allocates a red-black-tree node per new level,
+  and scatters those nodes across cache lines. The ladder is O(1), allocates nothing to
+  create/destroy a level (the slot already exists), and is cache-local — real order flow
+  clusters tightly around the mid, so the working set is a few adjacent slots.
+- **Trade-off — the band assumption:** The array spans a bounded `1<<17`-tick band
+  (~3 MB/side), sized once lazily and recentred on the first resting price. Out-of-band
+  prices spill to a small `std::map` **fallback** so the book is correct for *any* input.
+- **Follow-up — isn't a fixed band fragile?** It's a correctness safety net, not a
+  constraint: real instruments trade in a tight known range, so the fallback is essentially
+  never hit on a live feed. You pay the band's memory to delete the per-access log-n pointer
+  chase on the hot working set.
+- **Follow-up — best-price after draining the top level?** Scan to the next occupied slot in
+  the worse-price direction — a short hop, because gaps near the mid are tiny.
+
+### 3. Intrusive FIFO + object pool instead of `std::list`
+- **What:** Resting orders thread onto a level via `next`/`prev` links **inside** the node
+  (`OrderNode`); nodes come from a free-list arena (storage in a `std::deque` for stable
+  addresses).
+- **Why:** A `std::list` allocates a cell per push and frees it per pop — the profiler's
+  single biggest cost, hit on every rest/fill/cancel. Intrusive links splice pointers
+  (O(1), no allocation); the pool recycles drained nodes so the hot path never calls the
+  allocator once warm. Stable addresses let the id index hold a raw `OrderNode*`.
+- **Trade-off:** Manual lifetime management vs. the STL doing it for you.
+- **Follow-up — why keep `Order` clean if the list is "intrusive"?** The public `Order` DTO
+  is part of the stable API and is copied into trades/results, so it's kept byte-identical;
+  the links live in the `OrderNode` that embeds it. Still genuinely intrusive (no separate
+  list cell), without polluting the wire type.
+
+### 4. Flat open-addressing id index instead of `std::unordered_map`
+- **What:** `FlatIdMap` — one contiguous array, linear probing, splitmix64 finalizer to
+  scatter dense increasing ids, **backward-shift deletion** (no tombstones).
+- **Why:** libc++'s `unordered_map` is node-based: a malloc per insert, a free per erase,
+  plus probe/erase cost — the largest *removable* leaf after steps 2–3. Open addressing
+  touches one cache line in the common case and only allocates on a rare 2× growth.
+- **Follow-up — why backward-shift, not tombstones?** The feed is relentless insert/erase
+  churn; tombstones would accumulate and degrade probe length. Backward-shift keeps the
+  table clean indefinitely.
+
+### 5. `EventSink` virtual interface, engine holds `EventSink*` (default null)
+- **What:** One observer interface (trade/accept/cancel/modify/reject); engine borrows a raw
+  pointer, gates all emission behind one `if (sink_)`.
+- **Why:** Zero overhead when nobody listens — a single perfectly-predicted branch, no
+  per-event work/allocation. Five `std::function` members would each carry type-erased
+  (maybe heap) state and an empty-check per call. A raw borrowed pointer correctly expresses
+  "caller owns lifetime."
+- **Follow-up — why not callbacks?** The five events are one cohesive contract a consumer
+  implements together; grouping beats juggling five independent slots.
+
+### 6. Build on STL first, optimize profiler-first
+- **What:** v0 was `std::map` + `std::list` + `std::unordered_map`, fully tested. Then a
+  measured pass: profile → fix the dominant cost → re-measure, in order
+  pool → ladder → flat index.
+- **Why:** Correct-and-simple first means the optimization has a behavioral oracle (77 tests
+  + invariants stay green at every step). Profiling (macOS `sample`) showed **allocation
+  dominated**, so allocation was attacked first — not guessed. Each step was isolated so its
+  delta is attributable.
+- **Result:** 1.47× end-to-end, and a **zero-allocation steady-state hot path** enforced in
+  CI by `alloc_check`.
+
+### Things deliberately *not* done (scope discipline)
+- **Owner-based self-trade prevention** — `Order` has no owner; matching is purely
+  price-time. The only id-level rule is duplicate-live-id rejection. A venue feature for
+  later, behind a flag.
+- **The `OrderResult.fills` vector** is the one remaining hot-path allocation; it's part of
+  the stable public API, absent on the rest/cancel path, and *reported* by `alloc_check`
+  rather than hidden.
+- See the README's "Limitations / future work" for the bigger items (threading, lock-free
+  SPSC ingest, binary ITCH feed, multi-instrument, persistence).
+
+---
+
 ## Baseline benchmark numbers ("before")
 
 Recorded 2026-06-15 via `bench/run_bench.sh`. These are the reference figures to

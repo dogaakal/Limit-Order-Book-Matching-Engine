@@ -22,9 +22,10 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-option(LOB_BUILD_TESTS "Build unit tests" ON)
-option(LOB_BUILD_BENCH "Build benchmarks" ON)
-option(LOB_BUILD_APPS  "Build CLI apps"  ON)
+option(LOB_BUILD_TESTS  "Build unit tests"                ON)
+option(LOB_BUILD_BENCH  "Build benchmarks"               ON)
+option(LOB_BUILD_APPS   "Build CLI apps"                 ON)
+option(LOB_BUILD_PYTHON "Build the pybind11 `lob` module" OFF)
 
 include(FetchContent)
 
@@ -53,4 +54,12 @@ endif()
 # ---------------------------------------------------------------------------
 if(LOB_BUILD_BENCH)
     add_subdirectory(bench)
+endif()
+
+# ---------------------------------------------------------------------------
+# Python bindings (pybind11) — off by default; on for the pip/scikit-build
+# packaging build. See bindings/CMakeLists.txt and python/README.md.
+# ---------------------------------------------------------------------------
+if(LOB_BUILD_PYTHON)
+    add_subdirectory(bindings)
 endif()

@@ -35,6 +35,15 @@ compile_commands.json
 .DS_Store
 Thumbs.db
 
+# Python (pybind11 bindings, see python/README.md)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+dist/
+wheelhouse/
+
 # Generated market-data feeds: regenerate locally with lob_gen (see
 # data/FORMAT.md). Only the small committed sample is kept.
 /data/*.csv

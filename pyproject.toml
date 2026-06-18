@@ -1,0 +1,34 @@
+# Python packaging for the `lob` extension module, built from the C++ engine via
+# scikit-build-core (which drives the existing CMake build). pybind11 itself is
+# pulled in by CMake's FetchContent (see bindings/CMakeLists.txt), so it is not
+# listed as a build requirement here.
+#
+# The binding is for ergonomics/experimentation; the latency-critical path stays
+# pure C++ (see bench/). See python/README.md for build + install instructions.
+
+[build-system]
+requires = ["scikit-build-core>=0.8"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "lob"
+version = "1.0.0"
+description = "Python bindings for a C++ limit-order-book matching engine"
+readme = "python/README.md"
+requires-python = ">=3.8"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.scikit-build]
+cmake.version = ">=3.20"
+# Build only the extension module — skip the C++ tests, benchmarks and CLI apps
+# (and their FetchContent dependencies) when packaging for Python.
+cmake.define.LOB_BUILD_PYTHON = "ON"
+cmake.define.LOB_BUILD_TESTS = "OFF"
+cmake.define.LOB_BUILD_BENCH = "OFF"
+cmake.define.LOB_BUILD_APPS = "OFF"
+wheel.expand-macos-universal-tags = true
+
+[tool.pytest.ini_options]
+testpaths = ["python"]
